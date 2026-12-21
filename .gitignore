@@ -20,3 +20,6 @@ candidate_results/
 htmlcov/
 docker-compose.override.yml
 .ruff_cache/
+
+# Office lock files
+~$*
