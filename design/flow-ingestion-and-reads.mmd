@@ -1,0 +1,49 @@
+flowchart LR
+    %% ---------- Write path ----------
+    subgraph UPSTREAM["Upstream"]
+        P["Customer tools / integrations"]
+        S["scripts/produce_events.py"]
+    end
+
+    P -->|"JSON event, key = task id"| K[("Kafka: tasks.events (6 partitions)")]
+    S -->|"JSON event, key = task id"| K
+
+    subgraph WORKER["Consumer worker (consumer group task-service)"]
+        POLL["Poll batch"] --> V{"Valid TaskEvent?"}
+        V -->|"no"| DLQ[("Kafka: tasks.events.dlq")]
+        V -->|"yes"| CO["Group by task id: same task in order, different tasks concurrently"]
+        CO --> UPS["Idempotent upserts by id with version guard"]
+        UPS -->|"refused by the store"| DLQ
+        UPS -->|"transient error"| RETRY["Backoff and retry, no commit"]
+        RETRY --> UPS
+        UPS --> CH{"Document changed?"}
+        CH -->|"no: duplicate or stale"| COMMIT["Commit offsets"]
+        CH -->|"yes"| INV["Invalidate chain:X and members of X (best effort)"]
+        INV --> COMMIT
+        DLQ --> COMMIT
+    end
+
+    K --> POLL
+    UPS --> M[("MongoDB taskdb.tasks, unique index on id")]
+    INV --> R[("Redis chain cache")]
+
+    %% ---------- Read path ----------
+    subgraph API["Task API (stateless, N replicas)"]
+        REQ["GET /tasks/id/dependencies"] --> VAL{"Valid id?"}
+        VAL -->|"no"| E422["422"]
+        VAL -->|"yes"| RC{"Cache hit? (circuit breaker, 50 ms timeout)"}
+        RC -->|"hit"| OK["200 chain"]
+        RC -->|"miss or Redis down"| G["Find task, then graphLookup ancestors in chunks of 1,000 (5 s limit)"]
+        G -->|"Mongo unreachable or too slow"| E503["503 + Retry-After"]
+        G -->|"other store error"| E500["500, logged"]
+        G -->|"task not found"| E404["404"]
+        G --> CL{"Classify chain"}
+        CL -->|"complete"| CW["Cache chain and members sets (best effort)"]
+        CW --> OK
+        CL -->|"incomplete / cycle_detected / truncated"| OKN["200 with status, not cached"]
+    end
+
+    U(["Client"]) --> REQ
+    RC -.-> R
+    CW -.-> R
+    G -.-> M

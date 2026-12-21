@@ -1,0 +1,67 @@
+sequenceDiagram
+    autonumber
+    participant UP as Upstream / produce_events.py
+    participant K as Kafka tasks.events
+    participant C as Consumer worker
+    participant M as MongoDB tasks
+    participant R as Redis cache
+    participant API as Task API
+    actor U as User
+
+    Note over UP,C: Out-of-order arrival - F (depends on D) arrives before D
+    UP->>K: produce F (parent D), key F
+    K->>C: poll batch
+    C->>C: validate, group by task id
+    C->>M: upsert F by id
+    M-->>C: inserted
+    C->>R: invalidate chain:F and members:F
+    C->>K: commit offset
+
+    U->>API: GET /tasks/F/dependencies
+    API->>R: GET chain:F
+    R-->>API: miss
+    API->>M: find F, then graphLookup from D
+    M-->>API: F found (parent D), D not found
+    API-->>U: 200 status incomplete, missing_task_id D
+    Note right of API: Incomplete chains are never cached
+
+    UP->>K: produce D (root), key D
+    K->>C: poll batch
+    C->>M: upsert D by id
+    M-->>C: inserted
+    C->>R: invalidate chain:D and members:D
+    C->>K: commit offset
+
+    Note over UP,C: Replay - D delivered again
+    UP->>K: produce D (same payload)
+    K->>C: poll batch
+    C->>M: upsert D by id
+    M-->>C: matched 1, modified 0
+    C->>C: count as duplicate, skip invalidation
+    C->>K: commit offset
+
+    U->>API: GET /tasks/F/dependencies
+    API->>R: GET chain:F
+    R-->>API: miss
+    API->>M: find F, then graphLookup from D
+    M-->>API: F, and D (a root)
+    API->>R: SET chain:F with TTL, SADD members:D F
+    API-->>U: 200 status complete, dependencies D
+
+    Note over API,R: Graceful degradation
+    alt Redis unavailable
+        API--xR: GET chain:F times out or circuit open
+        API->>M: find F, then graphLookup from D
+        M-->>API: F, and D (a root)
+        API-->>U: 200 status complete (uncached)
+    else MongoDB unavailable
+        API->>R: GET chain:F
+        alt cache hit
+            R-->>API: cached chain
+            API-->>U: 200 status complete
+        else cache miss
+            R-->>API: miss
+            API--xM: query fails (unreachable or over 5 s)
+            API-->>U: 503 with Retry-After
+        end
+    end
