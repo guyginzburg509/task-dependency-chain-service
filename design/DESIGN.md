@@ -83,9 +83,22 @@ These are fixed as part of this work, with the smallest change that unblocks eac
 ```
 
 - `TaskEvent` uses strict types: `id` and `title` are required strings with length limits, `parent_task_id` is optional, and `version` is an optional integer from 0 to 2⁶³−1 (the largest integer MongoDB stores; a larger one would fail at write time).
-  Strict types also block **operator injection** into MongoDB, such as `"id": {"$ne": null}`.
+  Typed string ids with a restricted character set also block **operator injection** into MongoDB, such as `"id": {"$ne": null}`.
 - `parent_task_id: ""` is read as "no dependency" (a root), because some tools send an empty string for "none". Rejecting it would lose the whole task.
 - A **self-reference** (`parent_task_id == id`) is stored as written and reported as `cycle_detected` when the chain is read. Bad data is never silently rewritten.
+
+**Why a separate `TaskEvent` model instead of reusing `Task`.** The two models sit on opposite sides of the service. `TaskEvent` is what we *accept* from upstream: untrusted input. `Task` is what we *return*: the existing `GET /tasks/{task_id}` response, and the items of the chain. Each needs different rules:
+
+| Concern | `Task` (output, from the scaffold) | `TaskEvent` (input) |
+|---|---|---|
+| Missing `id` | Filled with a new UUID (`default_factory=uuid4`), which would silently create a phantom task | Required: the event is rejected and goes to the DLQ |
+| Types | Lax coercion | `strict=True`: `"3"`, `3.0` or `true` as a `version` is rejected rather than silently read as the integer 3 |
+| Ids and title | Any string | Ids: 1–128 characters of `[A-Za-z0-9_-]`, so only plain strings reach MongoDB filters (no objects such as `{"$ne": null}`, no operator characters); title: at most 512 characters |
+| `parent_task_id: ""` | Kept as `""`, a parent that can never exist | Normalised to `None` (a root) |
+| `version` | Not part of the public contract | Optional ordering field, 0 to 2⁶³−1 (§6.3) |
+| Mutability | Mutable | `frozen=True`: an event cannot be changed after validation |
+
+Using one model for both would either weaken validation of the input or change the public API's contract, and the ticket says the existing endpoint stays as it is. The cost is two small classes, so keeping them separate is the cheaper option.
 
 ### 6.2 Consumer worker
 
@@ -118,6 +131,17 @@ These are fixed as part of this work, with the smallest change that unblocks eac
 ### 6.3 Idempotency: duplicates, replays and stale events
 
 The idempotency key is the **natural key `id`**, enforced by a unique index. No separate store of processed event ids is needed, because applying the same event again yields the same document.
+
+**What `version` means.** `version` is an optional integer that upstream increases each time a task changes. It answers one question: *is this event newer than what is already stored?*
+Idempotency alone does not answer it. Replaying an event is harmless only while nothing newer has been stored. Kafka keeps the events of one task in order *within its partition*, which covers producer retries and offset replays. It does not cover an upstream system re-sending an old payload as a new message, or the brief reordering after partitions are added. With `version`, an old event can never overwrite newer data, whatever the delivery path.
+
+The check and the write are a **single atomic operation**: the version is part of the upsert's filter, so there is no read-then-write race between consumers.
+
+- **The stored version is not newer:** the filter matches and the task is updated.
+- **A newer version is stored:** the filter misses, so the upsert tries to *insert* a second document with the same `id`. The unique index refuses it with `DuplicateKeyError`.
+- **The one retry:** a first `DuplicateKeyError` can also mean another consumer inserted the same new task at the same moment. So the write is retried once: in that race the retry now matches, while a newer stored version makes it fail again. The event is then **stale** and is skipped.
+
+`version` is optional because the documented schema did not have it (Q2). The rules for events without one are in the table below.
 
 | Situation | Mechanism | Result |
 |---|---|---|
@@ -193,6 +217,16 @@ Alternatives considered:
 | B′. A single `$graphLookup` for the whole chain | 1 round trip | O(1) | Fails on deep chains with long titles (16 MB document limit) |
 | C. Store an `ancestors[]` path on every task | O(1) | O(size of subtree) for every late arrival or re-parenting. This is complex, and order-dependent writes are exactly what the ticket warns about. | Too much write amplification and the risk of corrupt state |
 | D. Walk the chain in Redis with a Lua script | 1 round trip | Doubles the source of truth | Two stores to keep consistent |
+
+**Why `$graphLookup` at read time and not materialised ancestors (option C).** Materialising means storing on every task its full path to the root, for example `F.ancestors = [E, D]`. A read is then one lookup. The reason it was rejected is the write side:
+
+1. **The ordering problem moves to the write path, which is exactly what the ticket warns about.** To compute `F.ancestors` the consumer needs `E.ancestors`. If F arrives before E (out of order), F's path cannot be computed. When E finally arrives, every task already waiting below E has to be found and rewritten. Correctness then depends on how arrivals and repairs interleave across concurrent consumers. With read-time resolution, each event writes exactly one document, `{id, title, parent_task_id}`, and the result is the same in any order.
+2. **Write amplification.** Re-parenting a task, or the late arrival of an ancestor, rewrites the ancestors of its whole subtree. With deep chains (Q4: up to 10⁴) one event can touch thousands of documents. Doing that atomically needs multi-document transactions or a repair process, plus a way to recover when it stops halfway.
+3. **Replays stop being trivially safe.** Today a replayed event is a no-op upsert. With materialisation, a replayed or stale event can start a subtree rewrite, and every such rewrite needs the version rules as well.
+4. **The read advantage is smaller than it looks.** The response contains each ancestor's title, so even with `ancestors[]` a read still has to fetch `depth` documents, unless titles are copied into every descendant, which makes renaming a task a subtree rewrite too. `$graphLookup` fetches the same documents with one index seek per hop, inside the server, and the cache serves repeated reads (p95 15 ms).
+5. **One source of truth.** Only `parent_task_id` is stored, so state cannot drift. Bad data (a cycle, a missing parent) shows up as a status when the chain is read (`cycle_detected`, `incomplete`), instead of being frozen into stored paths.
+
+The read-time cost is O(depth) index seeks, measured at p95 0.6 s for a 10,000-deep chain without the cache. The Redis cache (§7.3) is in effect a *disposable* materialisation: it is rebuilt from MongoDB on a miss and bounded by its TTL, so the trouble described above cannot corrupt the stored data. If reads ever came to dominate, the cache would be extended before adding stored paths.
 
 Known limit: the response itself grows with the chain (about 0.6 MB for 10,000 ancestors with short titles). If chains far deeper than that turn up (Q4), the next step is to paginate the endpoint.
 
