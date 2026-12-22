@@ -7,6 +7,10 @@ ordered chain of tasks it depends on (ticket **TDS-142**, see `TASK.md`).
 The design, its trade-offs, and the reasoning behind the assumptions below are in
 **[design/DESIGN.md](design/DESIGN.md)**, with a flow and a sequence diagram.
 
+A slide summary of the assignment (assumptions, design, flows, key classes, tests, scaling and future work) is in
+**[presentation/](presentation/)**, as [PowerPoint](presentation/TDS-142%20Assignment%20Summary.pptx) (with speaker notes)
+and [PDF](presentation/TDS-142%20Assignment%20Summary.pdf).
+
 ## Domain
 
 - A **task** has an `id`, a `title` and an optional `parent_task_id`, the one task it depends on.
